@@ -98,6 +98,18 @@
     color: var(--efu-secondtext);
     text-decoration: none;
     transition: color 0.2s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.hot-more-arrow {
+    flex-shrink: 0;
+    transition: transform 0.2s ease;
+}
+
+.hot-more:hover .hot-more-arrow {
+    transform: translate(2px, -2px);
 }
 
 .hot-more:hover {
