@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300" role="img" aria-label="loading">
+  <!--
+    懒加载占位「加载图」。
+    用途：正文长图未加载完成时显示的占位图形（lazyload.placeholder）。
+    设计约束（都是上一版踩过的坑）：
+      1) 必须是**矢量 + 单个动画元素**：旧的 /img/loading.gif 是 440×330、106 帧、71.8KB 的动图，
+         一篇文章十几张 = 十几个满屏动图同时重绘，低端机直接卡死。这里总共只有 2 个 circle，
+         旋转由浏览器原生 SVG 动画承担，体积约 0.7KB（旧图的 1%）。
+      2) 比例固定 4:3，与 CSS 骨架（width:100% + aspect-ratio 4/3 + object-fit:contain）一致，
+         中途不会因为真图撑开而跳宽度。
+      3) 颜色写死中性灰（不能用 currentColor —— 外部 SVG 文档里 currentColor 不继承页面配色），
+         明暗两种主题下都可见。
+    还原/调整：改这里即可，不需要动 JS。
+  -->
+  <circle cx="200" cy="150" r="11" fill="none" stroke="#8b93a1" stroke-opacity="0.25" stroke-width="3"/>
+  <circle cx="200" cy="150" r="11" fill="none" stroke="#8b93a1" stroke-opacity="0.9" stroke-width="3"
+          stroke-linecap="round" stroke-dasharray="17 52">
+    <animateTransform attributeName="transform" type="rotate" from="0 200 150" to="360 200 150"
+                      dur="0.9s" repeatCount="indefinite"/>
+  </circle>
+</svg>
