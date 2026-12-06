@@ -31,20 +31,22 @@ const _inlineA = () => {
                     postMessage2Sw('update');
             };
 const messageEvent = (event) => {
-                const data = event.data;
-                sessionStorage.setItem(SESSION_KEY, data.type);
-                const list = data.data?.filter((url) => /\.(js|css)$/.test(url));
-                if (list?.length) {
-                    // @ts-ignore
-                    if (window.Pjax?.isSupported?.())
-                        list.forEach(pjaxUpdate);
-                    location.reload();
-                }
-                else {
-                    onSuccess();
-                    sessionStorage.removeItem(SESSION_KEY);
-                }
-            };
+      const data = event && event.data || {};
+      try {sessionStorage.setItem('updated', data.type);} catch (e) {/* noop */}
+
+      // 守卫：OAuth / 授权回跳中 —— 宁可这一轮不更新，也不能把登录流程刷断。
+      if (/[?&](code|state|error|error_description)=/.test(location.search)) {
+        try {sessionStorage.removeItem('updated');} catch (e) {/* noop */}
+        return;
+      }
+
+      const list = (data.data || []).filter((url) => /\.(js|css)$/.test(url));
+      if (list.length) {
+        location.reload();
+      } else {
+        try {sessionStorage.removeItem('updated');} catch (e) {/* noop */}
+      }
+    };
             _inlineA()
             navigator.serviceWorker.addEventListener('message', messageEvent)
         

@@ -1,0 +1,12 @@
+# Cloudflare Pages 重定向规则（随 public/ 一起上传）
+#
+# ★ 2026-09-30：归档页地址由 /archives/ 迁到 /posts/（Hexo 的 archive_dir: posts），
+#   全站链接已同步改完。这里给「旧链接 / 浏览器书签 / 搜索引擎收录 / 外部站点引用」
+#   兜一个永久跳转，避免它们变成 404。
+#
+# 语法：from<空格>to<空格>[状态码]；* 是 splat（:splat 取它的值）。
+# 只在 CF Pages 生效，本地 hexo server 不读这个文件。
+
+/archives/*          /posts/:splat        301
+/archives/           /posts/              301
+/archives            /posts/              301
