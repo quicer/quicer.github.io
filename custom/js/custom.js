@@ -149,6 +149,9 @@ function cardTimes() {
     e.querySelector(
       "#calendar-lunar"
     ).innerHTML = `${ganzhiYear}${animalYear}年&nbsp;${lunarMon}${lunarDay}`;
-    document.getElementById("schedule-days").innerHTML = daysUntilNewYear;
+    // ★ 部分页面（归档 / 友链等）的侧栏没有 schedule 卡片，
+    //   #schedule-days 取不到 ⇒ 直接写 innerHTML 会抛 TypeError 打断后面的脚本。
+    const scheduleDaysEl = document.getElementById("schedule-days");
+    if (scheduleDaysEl) scheduleDaysEl.innerHTML = daysUntilNewYear;
   }
 }

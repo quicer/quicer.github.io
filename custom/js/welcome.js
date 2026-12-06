@@ -27,7 +27,7 @@ document.addEventListener("DOMContentLoaded", (function() {
         }).then(willProceed => {
             willProceed ? setCookie("agreementAccepted", "true", 30) :
             window.history.length > 1 ? window.history.back() :
-            window.location.href = "https://quicer.js.cool";// 替换为希望重定向的 URL
+            window.location.href = "https://blog.quicer.top";// 替换为希望重定向的 URL
         });
     }
 
