@@ -431,6 +431,13 @@ import { Solitude } from "./core/api.js";
   const renderFooter = async () => {
     const target = document.getElementById("friend-links-in-footer");
     if (!target) return;
+    // 点击「刷新」按钮时的旋转动画（重启动画：先移除再强制回流后加回）
+    const refreshBtn = document.querySelector(".random-friends-btn");
+    if (refreshBtn) {
+      refreshBtn.classList.remove("is-refreshing");
+      void refreshBtn.offsetWidth;
+      refreshBtn.classList.add("is-refreshing");
+    }
     try {
       const data = await load();
       if (!target.isConnected) return;
@@ -456,6 +463,10 @@ import { Solitude } from "./core/api.js";
       more.href = config.more_url;
       fragment.append(more);
       target.replaceChildren(fragment);
+      // 新友链淡入 + 轻微上移的错峰动画
+      target.classList.remove("is-refreshed");
+      void target.offsetWidth;
+      target.classList.add("is-refreshed");
     } catch (error) {
       if (!target.isConnected) return;
       console.error("Unable to load random friend links:", error);

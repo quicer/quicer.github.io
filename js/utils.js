@@ -141,10 +141,39 @@
     lazyloadImg: () => {
       window.lazyLoadInstance = new LazyLoad({
         elements_selector: "img",
-        threshold: 0,
+        // 用户诉求：「加载时直接把当前页面所有东西加载出来」，不要滚动到一半才补图。
+        // threshold 语义 = 视口外还要提前多少像素开始加载。
+        //   0    → 必须进入视口才下载（滚动快就一路占位图）
+        //   900  → 提前 900px（约 1 屏），仍会在长列表里追不上手速
+        //   3000 → 提前约 3 屏，长页面滚动到任何位置图片都已就绪
+        // 代价仅是多下载几张图，而本站图片已全部转为 webp，可接受。
+        //
+        // ★★ 生效范围（2026-10-01 实测查明，别再踩）：
+        //   本实例的 threshold **只对带 `data-lazy-src` 的图片生效**。
+        //   该属性由 hexo filter（scripts/filter/lazyload.js）按 `lazyload.field` 注入，
+        //   而 `_config.Aether.yml` 里写的是 `field: post` ⇒ 只有**文章正文**的图带它。
+        //   其余图片（首页 / 归档页的列表封面）虽然被 elements_selector 选中，
+        //   却因缺少 data-lazy-src 被 vanilla-lazyload 判定为「已加载」直接跳过，
+        //   实际落回浏览器原生 `loading="lazy"`——距离由浏览器决定（桌面约 1250px、
+        //   移动端慢网可低至 300px），**在这里调 threshold 对它们毫无作用**。
+        //   ⇒ 那批列表封面已改为 `loading="eager"` 立即加载，见
+        //     layout/includes/mixins/common.pug 的 postCover mixin
+        //     与 source/js/archive-page.js 的 createPostItem。
+        //     本 threshold 继续服务于文章正文里的长图。
+        threshold: 3000,
+        // 用 data_src="lazy-src" 之外，同时把原生 loading 属性交给 LazyLoad 接管，
+        // 避免浏览器原生 lazy 与 LazyLoad 双重调度导致「先到视口再等一次下载」。
+        use_native: false,
         data_src: "lazy-src",
         callback_error: (img) => (img.src = Solitude.config.lazyload.error),
       });
+      // 初始就绪后立刻扫一遍：把已在 3 屏内的图片一次性排队下载，
+      // 而不是等用户第一次滚动才触发首个观察回调。
+      window.addEventListener(
+        "load",
+        () => window.lazyLoadInstance?.update(),
+        { once: true }
+      );
     },
     lightbox: function (selector) {
       const lightboxType = Solitude.config.lightbox;

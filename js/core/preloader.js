@@ -31,6 +31,7 @@ export const initPreloader = (api) => {
     clearTimeout(fallbackTimer);
     clearTimeout(slowTimer);
     document.removeEventListener("click", dismissOnClick);
+    document.removeEventListener("keydown", dismissOnKeydown);
     if (slowObserver) slowObserver.disconnect();
     sync();
     // 通知其它模块：全屏加载动画已结束（用于缓存清理提示等，避免其傻等 window.load）
@@ -48,6 +49,7 @@ export const initPreloader = (api) => {
     hintEl()?.classList.add("show");
     slowEl()?.classList.remove("show");
     document.addEventListener("click", dismissOnClick);
+    document.addEventListener("keydown", dismissOnKeydown);
     clearTimeout(fallbackTimer);
     clearTimeout(slowTimer);
     // 兜底：5 秒后无论如何关闭全屏加载动画
@@ -59,7 +61,16 @@ export const initPreloader = (api) => {
 
   // 点击任意处提前关闭全屏加载动画与提示弹窗；顶部进度条（Pace）继续，直到真正加载完成才消失
   const dismissOnClick = () => end();
+  // 键盘无障碍：Enter / Space 同样可关闭
+  const dismissOnKeydown = (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    if (!(event.target instanceof Element)) return;
+    if (!event.target.closest("#loading-hint")) return;
+    event.preventDefault();
+    end();
+  };
   document.addEventListener("click", dismissOnClick);
+  document.addEventListener("keydown", dismissOnKeydown);
 
   api.endLoading = end;
   window.addEventListener("load", end, { once: true });

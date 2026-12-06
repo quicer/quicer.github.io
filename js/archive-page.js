@@ -104,7 +104,12 @@ export const archivePageController = (() => {
       const image = createElement('img');
       image.src = post.cover;
       image.alt = post.title;
-      image.loading = 'lazy';
+      // ★ 2026-10-01 由 'lazy' 改为 'eager'：
+      //   这些缩略图是 JS 动态生成的，**没有 `data-lazy-src`**，因此不受本站懒加载库
+      //   （vanilla-lazyload，threshold: 3000）接管，只会退回浏览器原生 `loading="lazy"`，
+      //   其预加载距离由浏览器决定、代码不可控 → 表现为「滑到才下载、要等一会」。
+      //   本页每页仅 10 篇，立即加载的代价可接受，换来滚动零等待。
+      image.loading = 'eager';
       image.addEventListener('error', () => thumb.classList.add('is-fallback'), { once: true });
       const fallback = createElement('span', 'archive-page-thumb-fallback', (post.title || '文').trim().charAt(0) || '文');
       thumb.append(image, fallback);

@@ -14,28 +14,38 @@ const loadFeatureModules = async () => {
   const features = Solitude.config.feature_modules || {};
   const requests = [];
 
-  if (features.search === "local") requests.push(import("./search/local.js"));
-  if (features.search === "algolia") requests.push(import("./search/algolia.js"));
-  if (features.friend_links) requests.push(import("./friend_links.js"));
-  if (features.right_menu) requests.push(import("./right_menu.js"));
-  if (features.translate) requests.push(import("./tw_cn.js"));
+  // ★★ 动态 import 的路径必须带 `?v=<主题版本>` 缓存戳。
+  //   原因：main.js 自己在 body.pug 里是 `main.js?v=2.2.0.x`，但下面这些
+  //   `import("./search/local.js")` 是**裸路径**——swpp 的 matchCacheRule 对
+  //   站内 `.js` 一律缓存 2 天（且 cacheKey 会剥掉 ?query），于是「只改局部模块」
+  //   的更新会被 SW 持续喂旧文件，强刷也可能命中。拼上版本号即可让 URL 变化而破缓存。
+  const assetVer = Solitude.config?.assetVer || '';
+  const v = assetVer ? `?v=${encodeURIComponent(assetVer)}` : '';
+
+  if (features.search === "local") requests.push(import(`./search/local.js${v}`));
+  if (features.search === "algolia") requests.push(import(`./search/algolia.js${v}`));
+  if (features.friend_links) requests.push(import(`./friend_links.js${v}`));
+  if (features.right_menu) requests.push(import(`./right_menu.js${v}`));
+  if (features.translate) requests.push(import(`./tw_cn.js${v}`));
   if (features.post_ai && Solitude.page.is_post) {
-    requests.push(import("./post_ai.js").then((module) => { ai = module.default; }));
+    requests.push(import(`./post_ai.js${v}`).then((module) => { ai = module.default; }));
   }
   if (features.music) {
-    requests.push(import("./music.js").then((module) => {
+    requests.push(import(`./music.js${v}`).then((module) => {
       initializeMusicPlayer = module.initializeMusicPlayer;
     }));
   }
   if (features.weather) {
-    requests.push(import("./weather.js?v=6").then((module) => {
+    // 原来这里写死 `?v=6`（与其它模块不同源的孤立计数），改为统一走主题版本，
+    // 避免「改了 weather.js 忘记 bump 这个字面量」导致的缓存残留。
+    requests.push(import(`./weather.js?v=${encodeURIComponent(assetVer || '6')}`).then((module) => {
       initWeather = module.initWeather;
       weatherClickHandler = module.handleWeatherClick;
       hideWeatherModalHandler = module.hideWeatherModalAction;
     }));
   }
   if (features.covercolor) {
-    requests.push(import(`./covercolor/${features.covercolor}.js`).then((module) => {
+    requests.push(import(`./covercolor/${features.covercolor}.js${v}`).then((module) => {
       coverColor = module.coverColor;
       Solitude.coverColor = coverColor;
     }));
@@ -66,6 +76,15 @@ const sidebarFn = () => {
 
   lifecycle.listen($toggleMenu, "click", () => toggleMobileSidebar(true));
   lifecycle.listen($menuMask, "click", closeMobileSidebar);
+
+  // 点击抽屉菜单里的站内链接切换页面时，自动关闭菜单栏（否则切页后菜单仍挡在页面上）
+  lifecycle.listen($mobileSidebarMenus, "click", (event) => {
+    const link = event.target.closest("a[href]");
+    if (!link) return;
+    const href = link.getAttribute("href") || "";
+    if (!href || href === "#" || href.indexOf("javascript:") === 0) return;
+    closeMobileSidebar();
+  });
 
   let resizeFrame;
   lifecycle.listen(window, "resize", () => {
@@ -137,51 +156,122 @@ const scrollFn = () => {
   updateHeaderAndRightside(false, initTop);
 };
 
-const percent = () => {
-  const docEl = document.documentElement;
-  const body = document.body;
-  const scrollPos = window.pageYOffset || docEl.scrollTop;
-  const totalScrollableHeight =
-    Math.max(
-      body.scrollHeight,
-      docEl.scrollHeight,
-      body.offsetHeight,
-      docEl.offsetHeight,
-      body.clientHeight,
-      docEl.clientHeight
-    ) - docEl.clientHeight;
-  const scrolledPercent = totalScrollableHeight > 0
-    ? Math.round((scrollPos / totalScrollableHeight) * 100)
-    : 0;
-  const navToTop = document.querySelector("#nav-totop");
-  const rsToTop = document.querySelector(".rs_show .top i");
-  const percentDisplay = document.querySelector("#percent");
-  const endTarget =
+// 阅读进度 / 回顶按钮 / needEndHide。
+// 性能要点：原实现直接 `window.onscroll = percent`，每个滚动事件都会
+//   ① 读 6 个布局属性（scrollHeight / offsetHeight / clientHeight）→ 强制同步布局
+//   ② 做 4 次 querySelector + 1 次 getElementById + 1 次 offsetTop 读
+//   ③ querySelectorAll(".needEndHide") 并逐个写 class
+// 在长页面上等于每滚一像素就抖动一次布局，是"滚动割裂感"的主因之一。
+// 改后：滚动事件只负责标脏，真正的计算每帧最多一次；DOM 引用与总高度全部缓存。
+const percentCache = {
+  navToTop: null,
+  rsToTop: null,
+  percentDisplay: null,
+  endTarget: null,
+  endHide: [],
+  total: 0,
+  lastPercent: -1,
+  lastNearEnd: null,
+  raf: 0,
+  inited: false,
+};
+
+const invalidatePercentCache = () => {
+  percentCache.navToTop = document.querySelector("#nav-totop");
+  percentCache.rsToTop = document.querySelector(".rs_show .top i");
+  percentCache.percentDisplay = document.querySelector("#percent");
+  percentCache.endTarget =
     document.getElementById("post-comment") || document.getElementById("footer");
+  percentCache.endHide = document.querySelectorAll(".needEndHide");
+  percentCache.total = 0;
+  percentCache.lastPercent = -1;
+  percentCache.lastNearEnd = null;
+};
+
+// 页面级初始化（首次加载 + 每次 PJAX 切页后都要重取引用）
+const initPercentCache = () => {
+  percentCache.inited = true;
+  invalidatePercentCache();
+};
+
+const percentCompute = () => {
+  percentCache.raf = 0;
+  if (!percentCache.inited) initPercentCache();
+
+  const docEl = document.documentElement;
+  const scrollPos = window.pageYOffset || docEl.scrollTop;
+
+  // 总高度只在缓存失效、或已滚到底（内容可能因图片/评论变高）时重算，
+  // 避免每个滚动事件都触发一次强制布局。
+  if (
+    !percentCache.total ||
+    scrollPos + docEl.clientHeight >= percentCache.total - 2
+  ) {
+    const body = document.body;
+    percentCache.total =
+      Math.max(
+        body.scrollHeight,
+        docEl.scrollHeight,
+        body.offsetHeight,
+        docEl.offsetHeight,
+        body.clientHeight,
+        docEl.clientHeight
+      ) - docEl.clientHeight;
+  }
+
+  const totalScrollableHeight = percentCache.total;
+  const scrolledPercent =
+    totalScrollableHeight > 0
+      ? Math.round((scrollPos / totalScrollableHeight) * 100)
+      : 0;
+
+  const endTarget = percentCache.endTarget;
   const isNearEnd = endTarget
     ? window.scrollY + docEl.clientHeight >= endTarget.offsetTop
     : false;
+  const nearEnd = isNearEnd || scrolledPercent > 90;
 
-  navToTop?.classList.toggle("long", isNearEnd || scrolledPercent > 90);
-  rsToTop?.classList.toggle("show", isNearEnd || scrolledPercent > 90);
-  if (percentDisplay) percentDisplay.textContent =
-    isNearEnd || scrolledPercent > 90
-      ? navToTop
+  // 只在结果变化时写 DOM，避免每帧无谓的样式失效
+  if (nearEnd !== percentCache.lastNearEnd) {
+    percentCache.navToTop?.classList.toggle("long", nearEnd);
+    percentCache.rsToTop?.classList.toggle("show", nearEnd);
+    percentCache.lastNearEnd = nearEnd;
+  }
+  if (
+    percentCache.percentDisplay &&
+    scrolledPercent !== percentCache.lastPercent
+  ) {
+    percentCache.percentDisplay.textContent = nearEnd
+      ? percentCache.navToTop
         ? Solitude.config.lang.backtop
         : ""
       : scrolledPercent;
+    percentCache.lastPercent = scrolledPercent;
+  }
 
-  document
-    .querySelectorAll(".needEndHide")
-    .forEach((item) =>
-      item.classList.toggle("hide", totalScrollableHeight - scrollPos < 100)
-    );
+  const endHide = percentCache.endHide;
+  const hide = totalScrollableHeight - scrollPos < 100;
+  for (let i = 0; i < endHide.length; i++) {
+    endHide[i].classList.toggle("hide", hide);
+  }
+  // 洪墨AI 悬浮球（#postChat_button）由官方脚本动态注入，没有 .needEndHide 类、
+  // 也不在上面的收集列表里，这里显式补一次，让它在滚到底时与音乐/天气胶囊一起隐藏。
+  const pcBtn = document.getElementById("postChat_button");
+  if (pcBtn) pcBtn.classList.toggle("hide", hide);
+};
+
+// 滚动事件入口：只标脏，真正的计算交给 rAF（每帧最多一次）
+const percent = () => {
+  if (percentCache.raf) return;
+  percentCache.raf = window.requestAnimationFrame(percentCompute);
 };
 
 const showTodayCard = () => {
   const el = document.getElementById("todayCard");
   const topGroup = document.querySelector(".topGroup");
-  lifecycle.listen(topGroup, "mouseleave", () => el?.classList.remove("hide"));
+  // 第 76 轮：杂志编辑版首页不再渲染轮播区 ⇒ 必须守卫，避免 lifecycle.listen(null)
+  if (!el || !topGroup) return;
+  lifecycle.listen(topGroup, "mouseleave", () => el.classList.remove("hide"));
 };
 
 const initHomeCenter = () => {
@@ -195,8 +285,6 @@ const initHomeCenter = () => {
     ...container.querySelectorAll(".home-center-indicator"),
   ];
   const banner = container.querySelector(".home-center-banner");
-  const titleLink = container.querySelector(".home-center-title-link");
-  const titleTag = container.querySelector(".home-center-title-tag span");
   const categoryBar = document.getElementById("category-bar");
   let activeIndex = 0;
   let scrollFrame;
@@ -316,11 +404,37 @@ const initHomeCenter = () => {
     image.src = src;
   };
 
+  // ★ 轮播图「点击不跳转」的根因（2026-09-25）：
+  //   首页轮播项来源有三类 —— hometop.recommendList 里配的**外站项目**（如
+  //   werewolf.quicer.top / gomoku.quicer.top）、站内文章、以及兜底封面。
+  //   旧实现不看域名，一律走 `Solitude.pjax.loadUrl(link)`；而 pjax@0.2.8 只能接管
+  //   **同源** URL，跨域 URL 交给它 → 请求失败/被丢弃，表现就是「点了没反应」。
+  //   这里先判定是否同源：同源走 PJAX（保留无缝切页），**跨域则新标签页打开**
+  //   （用户 2026-09-25 明确要求，原先是本页跳走）。
+  const isSameOrigin = (link) => {
+    try {
+      return new URL(link, window.location.href).origin === window.location.origin;
+    } catch (error) {
+      return false;
+    }
+  };
+
   const navigate = (link, event) => {
     if (!link) return;
-    if (event?.metaKey || event?.ctrlKey) {
-      window.open(link, "_blank");
-    } else if (Solitude.pjax?.loadUrl) {
+    const openInNewTab = event?.metaKey || event?.ctrlKey;
+    const sameOrigin = isSameOrigin(link);
+
+    if (openInNewTab) {
+      window.open(link, "_blank", "noopener");
+      return;
+    }
+    // 跨域（或非法 URL）：不交给 PJAX。用户要求（2026-09-25）——跳外站时
+    // **在新标签页打开**，避免把访客从博客带走（同源站内文章仍走 PJAX 无缝切页）。
+    if (!sameOrigin) {
+      window.open(link, "_blank", "noopener,noreferrer");
+      return;
+    }
+    if (Solitude.pjax?.loadUrl) {
       Solitude.navigate(link);
     } else {
       window.location.href = link;
@@ -333,7 +447,9 @@ const initHomeCenter = () => {
     resetAutoPlay();
     banners.forEach((banner, bannerIndex) => {
       const isActive = bannerIndex === index;
+      // 滑动方向感：待场帧若在激活帧左侧则停左边，否则停右边，切换时图像+文字一起横向滑动
       banner.classList.toggle("active", isActive);
+      banner.classList.toggle("pos-left", !isActive && bannerIndex < index);
       banner.setAttribute("aria-hidden", String(!isActive));
       banner.tabIndex = isActive ? 0 : -1;
     });
@@ -354,25 +470,8 @@ const initHomeCenter = () => {
     const colorDeep = selectedStyle
       .getPropertyValue("--home-center-theme-op-deep")
       .trim();
-    titleLink.textContent = selected.dataset.title;
-    titleLink.href = selected.dataset.link;
-    titleTag.textContent = selected.dataset.label;
-    if (titleLink.animate) {
-      titleLink.animate(
-        [
-          { opacity: 0, transform: "translateY(22px) scale(0.96)" },
-          { opacity: 1, transform: "translateY(0) scale(1)" },
-        ],
-        { duration: 560, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" }
-      );
-      titleTag?.animate(
-        [
-          { opacity: 0, transform: "translateY(12px) scale(0.95)" },
-          { opacity: 0.95, transform: "translateY(0) scale(1)" },
-        ],
-        { duration: 480, delay: 90, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" }
-      );
-    }
+    // 标题/标签已随 banner-item 静态渲染（.home-center-caption），跟随图片一起滑动，
+    // 不再由 JS 改写 textContent —— 旧的独立文字面板动画已移除。
     container.style.setProperty("--current-theme", color);
     container.style.setProperty("--current-theme-op", colorOp);
     container.style.setProperty("--current-theme-op-deep", colorDeep);
@@ -406,11 +505,48 @@ const initHomeCenter = () => {
     startAutoPlay();
   };
 
+  // ---------- 窄屏轮播「跳动/抽搐」修复 ----------
+  // 窄屏下 .home-center-banner 是原生横向滚动容器（scroll-snap-type: x mandatory）。
+  // 旧的箭头/指示器/自动轮播实现里，既调用 select(index) 又调用
+  // banner.scrollTo({ behavior: "smooth" })，于是出现两个问题：
+  //   1) scroll-snap 的「吸」与 smooth 滚动互相拉扯 → 图片抽搐一下；
+  //   2) 平滑滚动过程中 scroll 事件连续触发，scrollLeft 取整后仍是旧索引 →
+  //      scroll 处理函数反复用旧索引调用 select()，class / CSS 变量来回翻转。
+  // 解决：程序化滚动期间临时关掉 snap 并置标志位，滚动结束（scrollend 或兜底超时）
+  // 再恢复，同时让 scroll 处理函数在程序化滚动期间直接跳过。
+  let programmaticScroll = false;
+  let scrollEndTimer = null;
+
+  const endProgrammaticScroll = () => {
+    programmaticScroll = false;
+    banner.style.scrollSnapType = "";
+    if (scrollEndTimer) {
+      clearTimeout(scrollEndTimer);
+      scrollEndTimer = null;
+    }
+  };
+
+  const scrollToIndex = (index, smooth = true) => {
+    if (window.innerWidth > 768 || !banner.clientWidth) return;
+    programmaticScroll = true;
+    banner.style.scrollSnapType = "none";
+    banner.scrollTo({
+      left: banner.clientWidth * index,
+      behavior: smooth ? "smooth" : "auto",
+    });
+    if (scrollEndTimer) clearTimeout(scrollEndTimer);
+    // Safari 旧版本没有 scrollend：用兜底定时器恢复
+    scrollEndTimer = setTimeout(endProgrammaticScroll, 640);
+    banner.addEventListener("scrollend", endProgrammaticScroll, { once: true });
+  };
+
   items.forEach((item, index) => {
     item.addEventListener("mouseenter", () => select(index));
     item.addEventListener("focusin", () => select(index));
   });
   banners.forEach((item, index) => {
+    // 记录本次交互的指针类型：触摸屏上「第一下只切换、第二下才跳转」，
+    // 鼠标/触控笔则直接跳转。（pointerdown 用捕获阶段，确保早于 click 拿到类型）
     let pointerType = "";
     item.addEventListener(
       "pointerdown",
@@ -418,17 +554,24 @@ const initHomeCenter = () => {
       true
     );
     item.addEventListener("click", (event) => {
-      if (pointerType === "touch" && window.innerWidth <= 768) {
+      const link = item.dataset.link;
+      if (!link) return;
+      // 点击落在左右箭头/指示器上时不处理（它们有各自的 handler）
+      if (event.target.closest(".home-center-arrow, .home-center-indicator")) return;
+
+      const isTouch = pointerType === "touch";
+      pointerType = "";
+      if (isTouch && window.innerWidth <= 768) {
         if (activeIndex === index) {
-          navigate(item.dataset.link, event);
+          navigate(link, event);
         } else {
           event.preventDefault();
           select(index);
+          scrollToIndex(index);
         }
       } else {
-        navigate(item.dataset.link, event);
+        navigate(link, event);
       }
-      pointerType = "";
     });
     item.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
@@ -441,18 +584,36 @@ const initHomeCenter = () => {
     indicator.addEventListener("click", (event) => {
       event.preventDefault();
       select(index);
-      if (window.innerWidth <= 768 && banner.clientWidth) {
-        banner.scrollTo({ left: banner.clientWidth * index, behavior: "smooth" });
-      }
+      scrollToIndex(index);
     });
   });
-  banner.addEventListener("scroll", () => {
-    cancelAnimationFrame(scrollFrame);
-    scrollFrame = requestAnimationFrame(() => {
-      if (window.innerWidth > 768 || !banner.clientWidth) return;
-      select(Math.round(banner.scrollLeft / banner.clientWidth));
+  // 左右箭头：循环切换（select() 内部会 resetAutoPlay 重置自动轮播计时）
+  [
+    [container.querySelector(".home-center-arrow-prev"), -1],
+    [container.querySelector(".home-center-arrow-next"), 1],
+  ].forEach(([btn, step]) => {
+    if (!btn || banners.length < 2) return;
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const nextIndex = (activeIndex + step + banners.length) % banners.length;
+      select(nextIndex);
+      scrollToIndex(nextIndex);
     });
   });
+  banner.addEventListener(
+    "scroll",
+    () => {
+      // 程序化滚动期间不响应：避免 scrollLeft 取整得到旧索引后反复 select() 造成抖动
+      if (programmaticScroll) return;
+      cancelAnimationFrame(scrollFrame);
+      scrollFrame = requestAnimationFrame(() => {
+        if (window.innerWidth > 768 || !banner.clientWidth) return;
+        select(Math.round(banner.scrollLeft / banner.clientWidth));
+      });
+    },
+    { passive: true }
+  );
   container.addEventListener("mouseenter", () => {
     isHovering = true;
     stopAutoPlay();
@@ -601,10 +762,40 @@ const asideStatus = () => {
   document.documentElement.classList.toggle("hide-aside", status === "hide");
 };
 
+// 浏览器地址栏 / PWA 状态栏配色随「是否在页面顶部」切换。
+// 性能要点：原实现被 handleScroll 在【每个 rAF 帧】调用，内部执行
+//   getComputedStyle(document.documentElement).getPropertyValue(...)
+// 读取根元素的自定义属性会强制全站样式重算（style recalc），
+// 与滚动叠加时会让主线程彻底饱和 —— 这正是"滚动割裂 + 下方内容延迟绘制"的元凶。
+// 改后：用状态位记忆「顶部 / 已滚动」，只有跨过边界那次才读一次计算样式。
+let themeColorState = null;
+let themeColorMetas = null;
+
+function getThemeColorMetas() {
+  if (!themeColorMetas || !themeColorMetas.themeColor?.isConnected) {
+    themeColorMetas = {
+      themeColor: document.querySelector('meta[name="theme-color"]'),
+      apple: document.querySelector(
+        'meta[name="apple-mobile-web-app-status-bar-style"]'
+      ),
+    };
+  }
+  return themeColorMetas;
+}
+
+// 深色/浅色切换、PJAX 切页后调用，使下一次滚动重新应用正确颜色
+function resetThemeColorState() {
+  themeColorState = null;
+  themeColorMetas = null;
+}
+
 function initThemeColor() {
   const currentTop = window.scrollY || document.documentElement.scrollTop;
+  const state = currentTop > 0 ? "scrolled" : "top";
+  if (state === themeColorState) return;
+  themeColorState = state;
   const themeColor =
-    currentTop > 0
+    state === "scrolled"
       ? "--efu-card-bg"
       : Solitude.page.is_post
       ? "--efu-cover-main"
@@ -617,18 +808,18 @@ function initThemeColor() {
 Solitude.initThemeColor = initThemeColor;
 
 function applyThemeColor(color) {
-  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
-  const appleMobileWebAppMeta = document.querySelector(
-    'meta[name="apple-mobile-web-app-status-bar-style"]'
-  );
-  themeColorMeta?.setAttribute("content", color);
-  appleMobileWebAppMeta?.setAttribute("content", color);
+  const metas = getThemeColorMetas();
+  metas.themeColor?.setAttribute("content", color);
+  metas.apple?.setAttribute("content", color);
   if (window.matchMedia("(display-mode: standalone)").matches) {
     document.body.style.backgroundColor = color;
   }
 }
 
 const handleThemeChange = (mode) => {
+  // 主题变量已变化，重置状态位并立刻按当前位置重新应用一次
+  resetThemeColorState();
+  initThemeColor();
   const themeChange = window.globalFn?.themeChange || {};
   Object.values(themeChange).forEach((fn) => fn(mode));
   lifecycle.emit("themeChange", { mode });
@@ -733,8 +924,12 @@ const actions = {
       aplayer.on("pause", () => this.syncMusicState(false));
       aplayer.on("ended", () => this.syncMusicState(false));
       aplayer.on("loadeddata", () => {
-        if (typeof coverColor === "function") coverColor(true);
+        applyMusicCoverColor();
         this.syncMusicState(Boolean(aplayer.audio && !aplayer.audio.paused));
+      });
+      // 换歌：APlayer 会异步替换 .aplayer-pic 的背景图，稍等一拍再重新取色
+      aplayer.on("listswitch", () => {
+        setTimeout(applyMusicCoverColor, 120);
       });
       aplayer.solitudeCapsuleBound = true;
     }
@@ -913,6 +1108,8 @@ const actions = {
 
     const header = document.getElementById("page-header");
     if (header) {
+      // 清理可能残留的关闭过渡类（快速连续开关时 hideConsole 的 700ms 定时器还没跑完）
+      header.classList.remove("console-settling");
       // 强制进入「下滑后 nav 显示」状态，让三颗胶囊都使用已有的玻璃样式
       header.classList.add("nav-fixed", "nav-visible", "console-open");
     }
@@ -937,12 +1134,23 @@ const actions = {
       .querySelector("#nav-console .console_switchbutton")
       ?.classList.remove("console-open");
 
+    // 第 74 轮：让 nav 的「视觉归位」与浮层淡出**同时开始、同时结束**。
+    // 旧实现把 console-open 一直留到 700ms 后一次性摘除：那时浮层早已散尽，
+    // nav 才突然从「页面标题胶囊」弹回「中间菜单胶囊」，观感就是背景/导航猛地一跳。
+    // 现在把 console-open 的两个职责拆开：
+    //   · console-open   —— 决定 #page-name / .menus_items 显隐，立刻释放，
+    //                       header.styl 已有的 .3s 过渡随即启动；
+    //   · console-settling —— 只接管 #nav 的 z-index，保证关闭动画期间
+    //                       nav 仍浮在浮层之上（否则胶囊会被浮层盖住）。
+    const header = document.getElementById("page-header");
+    if (header) {
+      header.classList.add("console-settling");
+      header.classList.remove("console-open");
+    }
+
     window.setTimeout(() => {
       consoleElement.classList.remove("show", "closing");
-      const header = document.getElementById("page-header");
-      if (header) {
-        header.classList.remove("console-open");
-      }
+      document.getElementById("page-header")?.classList.remove("console-settling");
       // 关闭后根据当前滚动位置重新判定顶部/下滑状态，恢复 nav 胶囊的正确显隐
       window.dispatchEvent(new Event("scroll"));
     }, 700);
@@ -1008,15 +1216,29 @@ const actions = {
     });
   },
   addRuntime() {
-    const el = document.getElementById("runtimeshow");
-    if (el && Solitude.config.runtime) {
-      el.innerText =
-        Solitude.timeDiff(new Date(Solitude.config.runtime), new Date()) +
-        Solitude.config.lang.day;
-    }
+    // ★ 建站天数容器的根因（2026-09-25）：
+    //   .webinfo 这份 DOM 在页面上存在**两份** —— ① 窄屏抽屉菜单 #sidebar-menus 内、
+    //   ② 桌面端侧边栏 #aside-content 内（asideAllInfo → asideWebInfo）。两份的 id 都是
+    //   #runtimeshow，而 getElementById 只返回**文档里第一个**匹配项，也就是抽屉菜单那份。
+    //   抽屉菜单在桌面端是 display:none 的 → 看起来就是「建站天数永远是空的」。
+    //   这里和 site-stats.js 一样改用 querySelectorAll('[id="..."]')，两份一起填。
+    const nodes = document.querySelectorAll('[id="runtimeshow"]');
+    if (!nodes.length || !Solitude.config.runtime) return;
+    const days =
+      Solitude.timeDiff(new Date(Solitude.config.runtime), new Date()) +
+      Solitude.config.lang.day;
+    nodes.forEach((el) => { el.innerText = days; });
   },
   toTalk(txt, event, element) {
+    // ★★★ 选择器顺序即优先级。
+    //   `#cs-editor` 必须排第一：本站评论区已由自建系统（CF Worker + D1）接管，
+    //   Waline / Valine / Artalk 的编辑器**在页面上根本不存在**。
+    //   旧列表里没有它 ⇒ 循环一个都没命中 ⇒ 直接走 `if (!filledEl)` 分支，
+    //   只弹一句「请先输入内容」的提示，编辑器**永远填不进去**。
+    //   这就是「essay 页点短文右下角的评论按钮无法引用」「右键『引用到评论』无效」
+    //   两条反馈的**同一个根因**。
     const inputs = [
+      "#cs-editor",
       ".wl-editor",
       "#wl-edit",
       ".el-textarea__inner",
@@ -1024,11 +1246,17 @@ const actions = {
       ".atk-textarea",
     ];
     let filledEl = null;
-    const quote = "> " + txt.replace(/\n/g, "\n> ") + "\n";
+    const quote = "> " + String(txt == null ? "" : txt).replace(/\n/g, "\n> ") + "\n";
     for (const selector of inputs) {
       const el = document.querySelector(selector);
       if (!el) continue;
-      el.value = quote;
+      // ★ 已有内容时**追加**引用，而不是覆盖 ——
+      //   用户可能先写了两句再回头引用一段短文/一张图，覆盖会静默毁掉他的输入。
+      //   空框时结果与原来的「直接赋值」完全一致。
+      const existing = typeof el.value === "string" ? el.value : "";
+      el.value = existing
+        ? existing.replace(/\s*$/, "") + "\n\n" + quote
+        : quote;
       el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
       filledEl = el;
       break;
@@ -1038,13 +1266,20 @@ const actions = {
       return;
     }
 
-    const postComment = document.getElementById("post-comment");
-    if (postComment) {
-      Solitude.scrollToDest(Solitude.getEleTop(postComment), 300);
+    // 滚动目标：Waline 是 #post-comment；自建评论系统是 #comment-system
+    // （旧代码只认前者 ⇒ 自建评论下即使填进去了也不会滚到输入框，用户以为没生效）。
+    const scrollAnchor =
+      document.getElementById("post-comment") ||
+      document.getElementById("comment-system") ||
+      (filledEl.closest && filledEl.closest("#comment-system, .cs-form, form"));
+    if (scrollAnchor) {
+      Solitude.scrollToDest(Solitude.getEleTop(scrollAnchor), 300);
     }
     filledEl.focus();
     const len = filledEl.value.length;
-    filledEl.setSelectionRange(len, len);
+    if (typeof filledEl.setSelectionRange === "function") {
+      filledEl.setSelectionRange(len, len);
+    }
 
     const isFromBber = element && element.closest && element.closest(".bber-reply");
     if (isFromBber) {
@@ -1186,17 +1421,55 @@ const actions = {
   categoriesBarActive() {
     const categoryBar = document.querySelector("#category-bar");
     const currentPath = decodeURIComponent(window.location.pathname);
-    const isHomePage = currentPath === Solitude.config.root;
+    // 「推荐」按钮：主页第一页 + 分页（/page/2/、/page/3/…）都算主页，保持高亮
+    const isHomePage =
+      currentPath === Solitude.config.root ||
+      /\/page\/\d+\/?$/.test(currentPath);
     if (categoryBar) {
+      // ★ 2026-09-25 修：「全部文章」/「归档」高亮时不进 Pjax 循环
+      //   根因：模板里的 `#archives` 项是按 is_archive() 渲染 select 的，而
+      //   「全部文章」菜单指向 /posts/（= theme.page.archives:0 的归档页副本）。
+      //   这里原先用 `currentPath.split("/").slice(-2,-1)[0]` 当 id 去 getElementById，
+      //   /posts/ 得到 "posts" —— 页面上根本没有 id="posts"，于是：
+      //     ① forEach 先把模板渲染出来的 select 全删掉；
+      //     ② activeItem 为 null → 不补回来 → 「全部文章」的高亮消失。
+      //   这就是「有的时候（渲染瞬间有、JS 跑完就没了）没有高亮」的原因。
+      //   改为：按「已知的活动项候选项」逐个试，命中即选中，比硬编码 path→id 稳。
+      const resolveActiveItemId = () => {
+        if (isHomePage) return "category-bar-home";
+        // 归档类页面（/archives/、/posts/、/page/N/ 等）统一高亮「全部文章」项
+        const isArchiveLike =
+          /\/archives\/?$/.test(currentPath) ||
+          /\/posts\/?$/.test(currentPath) ||
+          /^\/archives\//.test(currentPath) ||
+          /^\/posts\//.test(currentPath);
+        if (isArchiveLike) return "archives";
+        // /hot/ 页
+        if (/\/hot\/?$/.test(currentPath)) return "category-bar-hot";
+        // 其余（分类页 /categories/xxx/、标签页等）按倒数第二段取分类名
+        return currentPath.split("/").slice(-2, -1)[0];
+      };
+
       const categoryItems = categoryBar.querySelectorAll(".category-bar-item");
-      categoryItems.forEach((item) => item.classList.remove("select"));
-      const activeItemId = isHomePage
-        ? "category-bar-home"
-        : currentPath.split("/").slice(-2, -1)[0];
-      const activeItem = document.getElementById(activeItemId);
-      if (activeItem) {
-        activeItem.classList.add("select");
+      const activeItemId = resolveActiveItemId();
+      let activeItem = document.getElementById(activeItemId);
+      // 兜底：id 取不到时，尝试用「链接 href 与当前路径同源同路径」的项来定位
+      if (!activeItem) {
+        const normalized = currentPath.replace(/\/+$/, "") || "/";
+        activeItem = [...categoryItems].find((item) => {
+          const link = item.querySelector("a");
+          if (!link) return false;
+          try {
+            const url = new URL(link.getAttribute("href"), window.location.href);
+            return url.pathname.replace(/\/+$/, "") === normalized ||
+                   url.pathname.replace(/\/+$/, "") === "/archives" && normalized === "/posts";
+          } catch (error) {
+            return false;
+          }
+        }) || null;
       }
+
+      categoryItems.forEach((item) => item.classList.toggle("select", item === activeItem));
     }
   },
   scrollCategoryBarToRight() {
@@ -1346,6 +1619,8 @@ const actions = {
   },
   homeTypeit() {
     if (typeof home_subtitle === "undefined") return;
+    // 第 76 轮：杂志编辑版去掉轮播，打字机目标 .banners-title-small 已不存在
+    if (!document.querySelector(".banners-title-small")) return;
     const ty = new TypeIt(".banners-title-small", {
       speed: 200,
       waitUntilVisible: true,
@@ -1475,7 +1750,12 @@ const addHighlight = () => {
 class toc {
   static init() {
     const tocContainer = document.getElementById("card-toc");
-    if (!tocContainer || !tocContainer.querySelector(".toc a")) {
+    // 第 76 轮：杂志编辑风撤掉了 #aside-content 侧栏，目录改由
+    // layout/post.pug 的 .ed-toc 承载；短文 / page.toc=false 时该节点不存在。
+    // 不能把 !tocContainer 与「无目录项」合并，否则会对 null 取 style 而中断
+    // initializeApp 的整个异步初始化链（后续 forPostFn / 各类 glow 全都不跑）。
+    if (!tocContainer) return;
+    if (!tocContainer.querySelector(".toc a")) {
       tocContainer.style.display = "none";
       return;
     }
@@ -1504,6 +1784,8 @@ class toc {
   static active(toc) {
     const $article = document.querySelector(".article-container");
     const $tocContent = document.getElementById("toc-content");
+    // 第 76 轮：autoScroll() 会直接读 $tocContent.scrollTop，缺节点必须早退
+    if (!$article || !$tocContent) return;
     const list = $article.querySelectorAll("h1,h2,h3,h4,h5,h6");
     let detectItem = "";
 
@@ -1656,7 +1938,9 @@ const scrollFnToDo = () => {
 
   if (toc) {
     const $cardTocLayout = document.getElementById("card-toc");
-    const $cardToc = $cardTocLayout.querySelector(".toc-content");
+    // 第 76 轮：侧栏目录已退出 DOM，节点缺失时直接跳过，避免 null.querySelector
+    const $cardToc = $cardTocLayout?.querySelector(".toc-content");
+    if (!$cardTocLayout || !$cardToc) return;
     const tocItemClickFn = (e) => {
       const target = e.target.closest(".toc-link");
       if (!target) return;
@@ -1786,12 +2070,148 @@ const initMusicCapsuleGlow = () => {
   bindGlowCard("#nav-music");
 };
 
+// ---------- 音乐胶囊主题色：封面取色 ----------
+// 胶囊的主题色（hover / 播放态背景、进度条高光）由 CSS 变量 --efu-music 驱动。
+// 封面（#nav-music .aplayer-pic 的 background-image）要等 Meting 拉到歌单后才写入，
+// 而胶囊是 preload="none" —— 不点播放就不会触发 loadeddata。旧逻辑只在
+// aplayer.on("loadeddata") 里取色，于是「没播过歌之前 hover 音乐胶囊」看到的
+// 一直是默认主题色，而不是封面取色。
+// 现在：aplayer 结构一就绪就开始取色，并用 MutationObserver 兜住封面晚到的情况；
+// 换歌时再由 listswitch 重新取色。
+let musicCoverObserver = null;
+let musicCoverRetryTimer = null;
+
+const applyMusicCoverColor = () => {
+  const pic = document.querySelector("#nav-music .aplayer-pic");
+  if (!pic || !pic.style.backgroundImage) return false;
+  if (typeof coverColor === "function") coverColor(true);
+  return true;
+};
+
+const watchMusicCoverColor = () => {
+  if (applyMusicCoverColor()) return;
+
+  musicCoverObserver?.disconnect();
+  musicCoverObserver = null;
+  clearInterval(musicCoverRetryTimer);
+  musicCoverRetryTimer = null;
+
+  const pic = document.querySelector("#nav-music .aplayer-pic");
+  if (pic) {
+    musicCoverObserver = new MutationObserver(() => {
+      if (applyMusicCoverColor()) {
+        musicCoverObserver?.disconnect();
+        musicCoverObserver = null;
+      }
+    });
+    musicCoverObserver.observe(pic, { attributes: true, attributeFilter: ["style"] });
+    return;
+  }
+
+  // .aplayer 结构尚未生成：短轮询等待（最多约 12s），出现后即取色
+  let tries = 0;
+  musicCoverRetryTimer = setInterval(() => {
+    tries += 1;
+    if (applyMusicCoverColor() || tries > 40) {
+      clearInterval(musicCoverRetryTimer);
+      musicCoverRetryTimer = null;
+    }
+  }, 300);
+};
+
+const disposeMusicCoverWatch = () => {
+  musicCoverObserver?.disconnect();
+  musicCoverObserver = null;
+  clearInterval(musicCoverRetryTimer);
+  musicCoverRetryTimer = null;
+};
+
 const initWeatherCapsuleGlow = () => {
   bindGlowCard("#nav-weather");
 };
 
+// 轮播图鼠标跟随高光（与音乐胶囊/about 同款；区别于「擦亮扫光」）
+// ⚠️ 宿主用 .home-center-content（整块卡片）而**不是** .home-center-right：
+//    用户要求左侧「技能图标云」也要有鼠标高光，两侧挂同一个宿主才能一次性覆盖，
+//    也避免两块各自注入 .about-pointer-glow 变成两条互相打架的描边。
+const initHomeCenterGlow = () => {
+  bindGlowCard(".home-center-content");
+};
+
+// 文章「赞赏作者」/「订阅」按钮：鼠标跟随高光（移除原有的擦亮扫光）
+const initRewardGlow = () => {
+  bindGlowCard(".post-reward .reward-button, .post-reward .reward-link.mode");
+};
+
 const initAsideCardGlow = () => {
   bindGlowCard("#aside-content .card-widget");
+};
+
+// ---------- 洪墨AI 对话面板：鼠标跟随高光 ----------
+// ⚠️ 面板是**点击悬浮球时由官方脚本动态创建**的 —— 页面加载完成时
+//    `document.getElementById("postChatMagic")` 还是 null，所以不能像上面那几个
+//    init*Glow 一样只跑一次 bindGlowCard。三层兜底：
+//      ① 立即试一次（PJAX 切页回来 / 面板已存在时直接生效）；
+//      ② MutationObserver 盯 document.body 子树 —— 面板整体插入时触发；
+//      ③ 捕获阶段监听 #postChat_button 点击，之后补两次 ——
+//         官方是把面板的多个子元素**分批**插进 #postChatMagic 的，observer 首次回调时
+//         .default-question-btn 可能还没到位（`.heo_show` 也是之后才加的类）。
+//    bindGlowCard 内部用 dataset.aboutGlowBound 去重 ⇒ 重复调用安全。
+// ⚠️ 宿主必须自身是「非 static 定位」（.about-pointer-glow 是 absolute，按宿主 rect 定位）。
+//    官方 .postChatMagic-Info / .postChatMagic-container 是 absolute ✓；
+//    .default-question-btn 官方是 static ✗ ⇒ 已在 capsule.styl 里补 position:relative。
+let postChatGlowObserver = null;
+let postChatGlowTimer = null;
+let postChatGlowClickHandler = null;
+
+const initPostChatGlow = () => {
+  const HOSTS =
+    ".postChatMagic-Info, .postChatMagic-container, .default-question-btn";
+
+  const rebind = () => {
+    const panel = document.getElementById("postChatMagic");
+    if (!panel) return;
+    bindGlowCard(HOSTS, panel);
+  };
+
+  rebind();
+
+  // 节流 200ms：AI 打字时消息区 DOM 每帧都在变，subtree 观察会疯狂回调
+  const schedule = () => {
+    if (postChatGlowTimer) return;
+    postChatGlowTimer = setTimeout(() => {
+      postChatGlowTimer = null;
+      rebind();
+    }, 200);
+  };
+
+  postChatGlowObserver?.disconnect();
+  postChatGlowObserver = new MutationObserver(schedule);
+  postChatGlowObserver.observe(document.body, {
+    childList: true,
+    subtree: true,
+  });
+
+  if (postChatGlowClickHandler) {
+    document.removeEventListener("click", postChatGlowClickHandler, true);
+  }
+  postChatGlowClickHandler = (event) => {
+    if (!event.target?.closest?.("#postChat_button")) return;
+    setTimeout(rebind, 80);
+    setTimeout(rebind, 400);
+  };
+  document.addEventListener("click", postChatGlowClickHandler, true);
+};
+
+const disposePostChatGlow = () => {
+  postChatGlowObserver?.disconnect();
+  postChatGlowObserver = null;
+  clearTimeout(postChatGlowTimer);
+  postChatGlowTimer = null;
+  if (postChatGlowClickHandler) {
+    document.removeEventListener("click", postChatGlowClickHandler, true);
+    postChatGlowClickHandler = null;
+  }
 };
 
 const initPostTagsScroll = () => {
@@ -1854,6 +2274,19 @@ const initPostTagsScroll = () => {
 };
 
 Solitude.refresh = async () => {
+  // 防御：任何方式切换页面后，中控台浮层都不应残留。
+  // PJAX 只替换内容区，而 #console 挂在 body 上不受影响 —— 若打开着中控台去点
+  // 某个跳转（评论卡片、搜索评论结果等），旧页面会带着浮层一起「过继」到新页面。
+  // 这里做一次无动画强制关闭，兜住所有没显式 hideConsole 的跳转入口。
+  const staleConsole = document.getElementById("console");
+  if (staleConsole?.classList.contains("show")) {
+    staleConsole.classList.remove("show", "closing");
+    document.getElementById("page-header")?.classList.remove("console-open", "console-settling");
+    document
+      .querySelector("#nav-console .console_switchbutton")
+      ?.classList.remove("console-open");
+  }
+
   lifecycle.disposePage();
   await loadFeatureModules();
   const { is_home, is_page, page, is_post, ai_text } = Solitude.page;
@@ -1865,6 +2298,11 @@ Solitude.refresh = async () => {
   runtime && Solitude.addRuntime();
   [
     scrollFn,
+    initPercentCache,
+    () => {
+      resetThemeColorState();
+      initThemeColor();
+    },
     sidebarFn,
     initTooltip,
     () => Solitude.addPhotoFigcaption(),
@@ -1896,9 +2334,18 @@ Solitude.refresh = async () => {
   initObserver();
   if (is_home) {
     showTodayCard();
-    initHomeCenter();
-    Solitude.initbbtalk();
     Solitude.homeTypeit();
+  }
+  // 动态条（essay mini，即 #bbTimeList/#bbtalk）现在也和轮播图一起跨页复用
+  // （homeTopBlock.pug），所以初始化条件从 is_home 改为「页面上存在 #bbtalk」。
+  if (document.getElementById("bbtalk")) {
+    Solitude.initbbtalk();
+  }
+  // 顶部轮播区现在也出现在归档 / 分类 / 热门 / 动态页
+  // （layout/includes/widgets/home/homeTopBlock.pug），
+  // 所以初始化条件从 is_home 改为「页面上存在 #home_center」。
+  if (document.getElementById("home_center")) {
+    initHomeCenter();
   }
   typeof updatePostsBasedOnComments === "function" &&
     updatePostsBasedOnComments();
@@ -1917,7 +2364,9 @@ Solitude.refresh = async () => {
     lifecycle.add(() => Solitude.musicPlayer?.destroy?.());
   }
   if (page === "archive") {
-    const { archivePageController, initArchivePage } = await import("./archive-page.js");
+    const { archivePageController, initArchivePage } = await import(
+      `./archive-page.js?v=${encodeURIComponent(Solitude.config?.assetVer || "")}`
+    );
     initArchivePage();
     lifecycle.add(() => archivePageController.destroy());
   }
@@ -1926,7 +2375,13 @@ Solitude.refresh = async () => {
   initRecentCommentCardGlow();
   initMusicCapsuleGlow();
   initWeatherCapsuleGlow();
+  watchMusicCoverColor();
+  lifecycle.add(disposeMusicCoverWatch);
+  initHomeCenterGlow();
+  initRewardGlow();
   initAsideCardGlow();
+  initPostChatGlow();
+  lifecycle.add(disposePostChatGlow);
   initPostTagsScroll();
   forPostFn();
   if (Solitude.config.feature_modules?.weather) {
@@ -1935,6 +2390,26 @@ Solitude.refresh = async () => {
 };
 
 // 博客更新后自动清理访客本地缓存，并在加载完成后弹出提示
+//
+// 注意：清理时必须**跳过期评论系统的登录凭证**。
+// 历史问题：这里原先把除 build-version 之外的所有 localStorage key 全部删除，
+// 而 Waline 3.x 正是把登录 token 存在 localStorage 的 WALINE_USER 里 ——
+// 于是每次部署（构建版本号变化）后，访客首次进入虽然拿到了最新内容，
+// 但评论区的登录态被一起清掉，表现为「登录后刷新/重进就自动注销」。
+// ★★ 必须把 QuiID 登录态也纳入保留名单（localStorage 键 `quiid_session`）。
+//   否则每次博客重新构建（buildVersion 变化）都会连同访客的 QuiID 登录态一起清掉，
+//   表现为「博客更新后重进 / 刷新就自动退出 QuiID 登录」。
+// ★★★ 2026-10-01 加入 `liquid-glass`：修「关掉液态玻璃后切页／刷新，玻璃又自己回来了」。
+//   根因链（已逐行核对）：
+//     ① `liquid-glass.js` / `glass-control.pug` **都不做 PJAX 重执行**，状态完全靠
+//        localStorage['liquid-glass'] 存活；
+//     ② 本文件的 `checkCacheUpdate()` 在每次「博客重新构建（buildVersion 变化）」后
+//        会**清空 localStorage 里所有不匹配本正则的键**；
+//     ③ `liquid-glass` 不在名单里 → 被清掉 → `isOn()` 读不到 'off' → 回落到「默认开」
+//        ⇒ 玻璃"莫名其妙又开了"。
+//   「有的时候有问题，有的时候没有」正是因为只在**部署过之后**才会发生一次。
+//   账号 / 评论登录态早就用同一个名单保护，开关偏好同理。
+const CACHE_PRESERVE_PATTERN = /(waline|twikoo|artalk|valine|comment_system|quiid|liquid-glass)/i;
 const checkCacheUpdate = () => {
   const cfg = Solitude.config || {};
   if (!cfg.cacheClean || !cfg.cacheClean.enable) return false;
@@ -1951,7 +2426,10 @@ const checkCacheUpdate = () => {
       const keysToRemove = [];
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (k && k !== KEY) keysToRemove.push(k);
+        if (!k || k === KEY) continue;
+        // 保留评论系统登录凭证（WALINE_USER / WALINE_USER_META / twikoo / ArtalkUser 等）
+        if (CACHE_PRESERVE_PATTERN.test(k)) continue;
+        keysToRemove.push(k);
       }
       queueMicrotask(() => {
         try {
@@ -1985,10 +2463,15 @@ const initializeApp = async () => {
   // “缓存清理完成”提示：在全屏加载动画结束时立即弹出（与“复制成功”同款 snackbar）。
   // 不再等待 window.load —— 图片多的页面 window.load 会滞后数秒，造成“清理慢”的错觉。
   if (needCachePopup) {
-    const text =
-      (Solitude.config.cacheClean && Solitude.config.cacheClean.text) ||
-      Solitude.config.lang.cache_clean_done ||
-      "缓存清理完成，已更新到最新版本！";
+    // 文案：优先使用「缓存清理完成，博客已更新至 xxx 版本」（xxx = 主题版本号，
+    // 读取 head 里的 <meta name="theme-version">，来源为 themes/Aether/package.json）
+    const themeVersion =
+      document.querySelector('meta[name="theme-version"]')?.content || "";
+    const text = themeVersion
+      ? `缓存清理完成，博客已更新至 ${themeVersion} 版本`
+      : (Solitude.config.cacheClean && Solitude.config.cacheClean.text) ||
+        Solitude.config.lang.cache_clean_done ||
+        "缓存清理完成，已更新到最新版本！";
     let shown = false;
     const showCachePopup = () => {
       if (shown) return;

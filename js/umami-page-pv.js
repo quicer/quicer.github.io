@@ -2,7 +2,7 @@
  * 文章页浏览量填充（Umami 版）
  * ------------------------------------------------------------
  * 数据源：用户自有的 Umami Worker（Cloudflare 域名）
- *   https://hot.quicer-umami.indevs.in/page-views?path=/posts/xxx.html
+ *   https://hot.worker.quicer.top/page-views?path=/posts/xxx.html
  *
  * 设计要点：
  *  1) 从当前文章的 #umami-page-pv 元素读取 data-path；
@@ -12,7 +12,7 @@
  *  5) 监听 pjax:complete，文章切换后自动重新填充。
  */
 (function () {
-  var WORKER = "https://hot.quicer-umami.indevs.in/page-views";
+  var WORKER = "https://hot.worker.quicer.top/page-views";
   var TIMEOUT = 6000;
 
   function cacheKey(path) { return "umami_pv_" + path; }
@@ -46,11 +46,18 @@
       if (el.querySelector("i.fa-spin")) el.textContent = c ? c : "—";
     }, TIMEOUT);
 
-    fetch(WORKER + "?path=" + encodeURIComponent(path), { cache: "no-store" })
-      .then(function (r) {
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        return r.json();
-      })
+    // ★ 2026-10-01：接入 HotStore —— 同一篇文章 10 分钟内只请求一次；
+    //   Worker 的 /page-views 每次都要拉全站 path 榜单再查找，比较重，
+    //   「点开 → 返回 → 再点开」的来回切换不该重复打它。
+    var source = window.HotStore
+      ? window.HotStore.pageViews(path)
+      : fetch(WORKER + "?path=" + encodeURIComponent(path), { cache: "no-store" })
+          .then(function (r) {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.json();
+          });
+
+    source
       .then(function (data) {
         if (typeof data.views !== "number") throw new Error("invalid payload");
         done = true;

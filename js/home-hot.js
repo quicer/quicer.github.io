@@ -4,7 +4,7 @@
  * 排版复刻 /archives/：使用 .archive-page-item / .archive-page-number /
  * .archive-page-extend 等类名，仅 meta 文字由"日期"改为"浏览量"。
  * 数据源：用户自有的 Umami Worker（Cloudflare 域名）
- *   https://hot.quicer-umami.indevs.in?days=N&limit=20
+ *   https://hot.worker.quicer.top?days=N&limit=20
  *   返回 [{ url, title, views, cover }]，已按浏览量降序。
  */
 (function () {
@@ -181,13 +181,20 @@
     }
     bindRefs();
     setLoading();
-    var worker = (getShell().dataset.worker || 'https://hot.quicer-umami.indevs.in');
+    var worker = (getShell().dataset.worker || 'https://hot.worker.quicer.top');
     var limit = Math.max(Number(getShell().dataset.limit) || 20, 1);
-    fetch(worker + '?days=' + days + '&limit=' + limit, { cache: 'no-store' })
-      .then(function (r) {
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        return r.json();
-      })
+    // ★ 2026-10-01：接入 HotStore —— 多窗口合并 + 10 分钟缓存 + 并发去重。
+    //   本脚本带 pjax 属性，PJAX 切页后会**重新执行**（闭包里的 cache 随之丢失），
+    //   只有走 HotStore 才能真正跨页面复用同一份榜单。
+    var source = (window.HotStore && worker.indexOf('hot.worker.quicer.top') !== -1)
+      ? window.HotStore.rank(days, limit)
+      : fetch(worker + '?days=' + days + '&limit=' + limit, { cache: 'no-store' })
+          .then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+          });
+
+    source
       .then(function (data) {
         cache[key] = data || [];
         state.items = cache[key];

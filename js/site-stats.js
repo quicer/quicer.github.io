@@ -2,7 +2,7 @@
  * 站点访问量 / 访客数填充
  * ------------------------------------------------------------
  * 数据源：用户自有的 Umami Worker（Cloudflare 域名，稳定可达）
- *   https://hot.quicer-umami.indevs.in/stats  ->  { pv, uv }
+ *   https://hot.worker.quicer.top/stats  ->  { pv, uv }
  *
  * 设计要点：
  *  1) 优先用 localStorage 缓存立即显示，避免每次都从转圈开始；
@@ -12,8 +12,13 @@
  *  4) 监听 pjax:complete，侧边栏被局部刷新后也能重新填充。
  */
 (function () {
-  var WORKER = "https://hot.quicer-umami.indevs.in/stats";
-  var TIMEOUT = 6000;
+  var WORKER = "https://hot.worker.quicer.top/stats";
+  // ★ 2026-10-01：6s → 9s。
+  //   改走 /bundle 后，这一个请求同时承担 stats + 今日热门 + 近 30 天阅读量，
+  //   服务端要跑 3 个上游查询 + 最多 8 篇文章页解析，比单独取 stats 慢。
+  //   超时兜底本身的语义没变（仍然会显示缓存值或 "—"），只是给它更宽裕的窗口，
+  //   避免「bundle 其实成功了、但 6s 兜底先把数字写成 —」的误伤。
+  var TIMEOUT = 9000;
   var IDS = ["site-stat-pv", "site-stat-uv"];
 
   function cacheKey(id) { return "site_stat_" + id; }
@@ -24,31 +29,36 @@
     try { localStorage.setItem(cacheKey(id), v); } catch (e) {}
   }
 
+  // 同一 id 可能同时出现在「桌面侧边栏」和「窄屏抽屉菜单」两处（DOM 里都存在），
+  // 用 getAllById 让两处都能被填充，避免窄屏菜单里的数字永远转圈。
+  function els(id) {
+    return document.querySelectorAll('[id="' + id + '"]');
+  }
+
   function fill(id, value) {
-    var el = document.getElementById(id);
-    if (!el) return;
-    el.textContent = value;
+    els(id).forEach(function (el) { el.textContent = value; });
   }
 
   // 已填过真实数据则缓存；否则（还在转圈）用缓存或占位兜底
   function showFallback(id) {
-    var el = document.getElementById(id);
-    if (!el) return;
-    if (el.querySelector("i.fa-spin")) {
-      var c = getCache(id);
-      el.textContent = c ? c : "—";
-    } else {
-      setCache(id, el.textContent);
-    }
+    els(id).forEach(function (el) {
+      if (el.querySelector("i.fa-spin")) {
+        var c = getCache(id);
+        el.textContent = c ? c : "—";
+      } else {
+        setCache(id, el.textContent);
+      }
+    });
   }
 
   function load() {
     // 先用缓存即时显示（仅当还是 spinner 时）
     IDS.forEach(function (id) {
-      var el = document.getElementById(id);
-      if (!el) return;
       var c = getCache(id);
-      if (c && el.querySelector("i.fa-spin")) el.textContent = c;
+      if (!c) return;
+      els(id).forEach(function (el) {
+        if (el.querySelector("i.fa-spin")) el.textContent = c;
+      });
     });
 
     var done = false;
@@ -57,11 +67,18 @@
       IDS.forEach(showFallback);
     }, TIMEOUT);
 
-    fetch(WORKER, { cache: "no-store" })
-      .then(function (r) {
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        return r.json();
-      })
+    // ★ 2026-10-01：改走 HotStore 统一数据层。
+    //   原实现每次都带 `cache: "no-store"` 直连 Worker，PJAX 每切一次页就重打一次；
+    //   现在由 HotStore 做 10 分钟内存 / 30 分钟会话级缓存，同一次浏览只请求一次。
+    //   HotStore 未加载时退回原来的直连行为，兜底逻辑（超时 / 显示缓存值 / "—"）完全不变。
+    var source = window.HotStore
+      ? window.HotStore.stats()
+      : fetch(WORKER, { cache: "no-store" }).then(function (r) {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        });
+
+    source
       .then(function (data) {
         if (typeof data.pv !== "number" || typeof data.uv !== "number") {
           throw new Error("invalid payload");

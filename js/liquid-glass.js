@@ -210,6 +210,12 @@
     var timers = new WeakMap();
     var CLOSE_DELAY = 90;
     var openPairs = [];
+    // 胶囊「放大」系数：.menus_items:hover / .menu-open 会 transform: scale(1.06)
+    // （见 glass.styl）。下拉挂在 body 上不随胶囊缩放，需要按这个系数预测终态位置。
+    var NAV_PILL_SCALE = 1.06;
+    // 是否有下拉处于展开状态。用于让 scroll 处理函数在没有展开项时 O(1) 直接返回，
+    // 避免每次滚动（含侧边栏标签横向滚动等捕获到的 scroll）都做一遍 DOM 查询。
+    var navDropOpen = false;
 
     function findDrop(label) {
       for (var i = 0; i < dropEls.length; i++) {
@@ -218,20 +224,58 @@
       return null;
     }
 
+    // 读取元素当前的缩放系数。取 computed transform 矩阵：
+    // 过渡进行中读到的就是"当前插值值"，正好是我们要的基准。
+    function currentScale(el) {
+      var tr = window.getComputedStyle(el).transform;
+      if (!tr || tr === 'none') return 1;
+      var m = tr.match(/matrix(3d)?\(([^)]+)\)/);
+      if (!m) return 1;
+      var v = m[2].split(',');
+      var s = m[1]
+        ? Math.sqrt(Number(v[0]) * Number(v[0]) + Number(v[1]) * Number(v[1]))
+        : Math.abs(Number(v[0]));
+      return s > 0 && isFinite(s) ? s : 1;
+    }
+
     // fixed 定位：用触发项 a.site-page 的实时 viewport 坐标。
     // 用触发项（而非 .menus_item 包装）作锚点，让下拉精确居中在菜单文字下方，
     // 避免 .menus_item 比 a 宽导致的几个像素偏移。水平居中由 CSS translateX(-50%) 完成。
-    // 注：下拉展开期间胶囊一直带 .menu-open（保持 hover 缩放），所以胶囊在 trigger hover
-    // 与 panel hover 两种状态下都是缩放态，实时坐标天然稳定，无需抵消缩放、也不会跳动。
-    function positionDrop(drop, anchor) {
+    //
+    // ★ 关键：菜单展开时胶囊会放大到 NAV_PILL_SCALE，锚点文字随之往外挪几像素。
+    //   旧实现用 requestAnimationFrame 每帧追锚点 —— 最终能对齐，但面板在展开的
+    //   .35s 里一直横向漂移，观感就是「hover 之后慢半拍/有延迟」。
+    //   现在直接按缩放系数一次性预测终态位置：面板一出现就落在最终位置不再移动，
+    //   胶囊放大动画自己长出来，视觉和上游仓库（下拉是菜单项子节点、天然跟着缩放）
+    //   一致，但不漂移。
+    //   ⚠️ 目标缩放要用 max(当前, 1.06) 而不是无脑乘 1.06：
+    //      鼠标已经悬停在菜单行上时 `:hover` 早就把胶囊放到 1.06 了，
+    //      这时若再乘一遍会多偏几个像素，而且此时不会有 transform 过渡 →
+    //      transitionend 兜底也不会触发，错位就留在那儿了。
+    function positionDrop(drop, anchor, container) {
       var r = anchor.getBoundingClientRect();
-      drop.style.left = (r.left + r.width / 2) + 'px';
-      drop.style.top = (r.bottom + 8) + 'px';
-    }
+      var left = r.left;
+      var top = r.top;
+      var width = r.width;
+      var height = r.height;
 
-    // 还原下拉面板自身的过渡（恢复 CSS 默认的 transform/opacity 过渡，去掉定位跟随过渡）
-    function clearDropFollow(drop) {
-      drop.style.transition = '';
+      if (container && container.classList.contains('menu-open')) {
+        var cur = currentScale(container);
+        var target = Math.max(cur, NAV_PILL_SCALE);
+        var cr = container.getBoundingClientRect();
+        var cx = cr.left + cr.width / 2;
+        var cy = cr.top + cr.height / 2;
+        // 锚点中心先换算回「未缩放」坐标，再按目标缩放投回去
+        var ux = (left + width / 2 - cx) / cur;
+        var uy = (top + height / 2 - cy) / cur;
+        width = (width / cur) * target;
+        height = (height / cur) * target;
+        left = cx + ux * target - width / 2;
+        top = cy + uy * target - height / 2;
+      }
+
+      drop.style.left = (left + width / 2) + 'px';
+      drop.style.top = (top + height + 8) + 'px';
     }
 
     // 清除所有菜单项的高亮（保证任意时刻中间 nav 只有 1 个底色高亮）。
@@ -248,30 +292,25 @@
       if (t) { clearTimeout(t); timers.delete(drop); }
 
       var container = drop._navContainer;
-      // 先按当前锚点定位（立即出现），再加 menu-open 触发放大动画。
-      positionDrop(drop, anchor);
       if (container && !container.classList.contains('menu-open')) {
-        container.classList.add('menu-open'); // 触发 CSS :hover 放大动画（可见）
-        // 放大动画(.35s)期间，用 rAF 每帧把下拉贴住锚点的【真实】视口坐标
-        // （getBoundingClientRect 读到的已是放大后值，直接定位，**绝不手动放射**，
-        // 否则双重放大=2.1.3.54 的坑）。这样下拉随胶囊平滑上移、零相对漂移，
-        // 且锚点是菜单文字（固定），不会"对齐鼠标"。放大结束(transitionend)后停 rAF。
-        if (container._followRAF) cancelAnimationFrame(container._followRAF);
-        var stopFollow = function (e) {
+        container.classList.add('menu-open'); // 触发 CSS 胶囊放大
+        // 放大过渡结束后再精确校正一次（预测值理论上已命中；这里兜住
+        // 其它状态锁定胶囊缩放的边界情况）。
+        if (container._dropSnap) container.removeEventListener('transitionend', container._dropSnap);
+        container._dropSnap = function (e) {
           if (e && e.propertyName !== 'transform') return;
-          container.removeEventListener('transitionend', stopFollow);
-          if (container._followRAF) { cancelAnimationFrame(container._followRAF); container._followRAF = null; }
-          positionDrop(drop, anchor); // 终态精确对齐
+          container.removeEventListener('transitionend', container._dropSnap);
+          container._dropSnap = null;
+          positionDrop(drop, anchor, container);
         };
-        container.addEventListener('transitionend', stopFollow);
-        var tick = function () {
-          positionDrop(drop, anchor);
-          container._followRAF = requestAnimationFrame(tick);
-        };
-        container._followRAF = requestAnimationFrame(tick);
+        container.addEventListener('transitionend', container._dropSnap);
       }
 
+      // 一次性定位到终态（不追帧、不漂移），再加 .show 触发展开动画。
+      positionDrop(drop, anchor, container);
+
       drop.classList.add('show');
+      navDropOpen = true;
       // 下拉展开期间：保持触发项高亮（即使鼠标已移到 body 级的下拉面板上，
       // 触发项的 :hover 已丢失，用该类等效维持换色高亮，直到下拉收起才移除）。
       // 先清除其它项残留高亮，确保任意时刻只有当前项 1 个高亮（避免快速切换时的多高亮重叠）。
@@ -284,6 +323,7 @@
       var t = timers.get(drop);
       if (t) { clearTimeout(t); timers.delete(drop); }
       drop.classList.add('show');
+      navDropOpen = true;
     }
 
     function hide(drop) {
@@ -292,23 +332,27 @@
       timers.set(drop, setTimeout(function () {
         drop.classList.remove('show');
         if (drop._navItem) drop._navItem.classList.remove('nav-item-active');
-        // 清除下拉可能残留的临时定位跟随过渡，避免下次展开/收起时 left/top 带多余过渡
-        clearDropFollow(drop);
-        // 取消放大期间的 rAF 跟随，并移除残留监听
         var c = drop._navContainer;
-        if (c) {
-          if (c._followRAF) { cancelAnimationFrame(c._followRAF); c._followRAF = null; }
-          // 移除可能仍在等待的 transitionend 监听（同名函数引用已丢失，靠一次性 + 上面 cancel 足够；
-          // 这里再清一次 menu-open 即可，监听会在下次 show 时重建并自我移除）
+        // 移除还没等到 transitionend 的定位校正监听，避免它对已收起的面板生效
+        if (c && c._dropSnap) {
+          c.removeEventListener('transitionend', c._dropSnap);
+          c._dropSnap = null;
         }
         // 该容器下若没有其它展开的下拉，才解除 menu-open，让胶囊缩放平滑还原
         var anyShown = dropdowns.querySelector('.menus_dropdown.show');
-        if (!anyShown && c) c.classList.remove('menu-open');
+        if (!anyShown) {
+          navDropOpen = false;
+          if (c) c.classList.remove('menu-open');
+        }
       }, CLOSE_DELAY));
     }
 
     // 滚动时直接收起所有下拉（而不是重新定位），避免下滑后下拉悬浮在内容上方
+    // 无展开项时立刻返回：本函数挂在 window 的 capture 阶段，页面滚动、
+    // 侧边栏标签横向滚动、首页轮播横向滚动都会命中，加状态位后常规滚动零开销。
     function hideAllOnScroll() {
+      if (!navDropOpen) return;
+      navDropOpen = false;
       for (var i = 0; i < dropEls.length; i++) {
         dropEls[i].classList.remove('show');
         if (dropEls[i]._navItem) dropEls[i]._navItem.classList.remove('nav-item-active');
@@ -341,7 +385,7 @@
     function repositionShown() {
       for (var i = 0; i < openPairs.length; i++) {
         if (openPairs[i].drop.classList.contains('show')) {
-          positionDrop(openPairs[i].drop, openPairs[i].anchor);
+          positionDrop(openPairs[i].drop, openPairs[i].anchor, openPairs[i].drop._navContainer);
         }
       }
     }

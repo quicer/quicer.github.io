@@ -90,6 +90,23 @@ const getWeatherInfo = (code) => {
   return WEATHER_CODE_MAP[key] || { icon: 'fa-cloud', desc: '未知' };
 };
 
+// 依据和风 condition.code 归类「天气色调」，驱动弹窗主视觉渐变与胶囊色调
+// （对应 capsule.styl 中的 .weather-modal[data-weather="..."] 规则）
+const getWeatherTone = (code) => {
+  const key = String(code);
+  if (key === '150' || key === '151' || key === '152' || key === '153') return 'night';
+  if (key === '104' || key === '900') return 'cloud';
+
+  switch (Number(key.slice(0, 1))) {
+    case 1: return 'sun';
+    case 2: return 'wind';
+    case 3: return 'rain';
+    case 4: return 'snow';
+    case 5: return 'fog';
+    default: return 'cloud';
+  }
+};
+
 const fetchJson = async (url, options = {}) => {
   const res = await fetch(url, options);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -282,6 +299,8 @@ const updateWeatherUI = (data, city) => {
   const rainProb = maxDay?.precipProb ?? 0;
 
   const capsule = document.getElementById("nav-weather");
+  const tone = getWeatherTone(current.code);
+  if (capsule) capsule.dataset.weather = tone;
   const iconEl = capsule?.querySelector(".weather-icon");
   const summaryEl = capsule?.querySelector(".weather-summary");
   if (iconEl) {
@@ -292,6 +311,7 @@ const updateWeatherUI = (data, city) => {
 
   const modal = document.getElementById("weather-modal");
   if (!modal) return;
+  modal.dataset.weather = tone;
 
   const modalIcon = modal.querySelector(".weather-modal-icon");
   renderIcon(modalIcon, current.code);
@@ -316,6 +336,12 @@ const updateWeatherUI = (data, city) => {
   setText(".weather-temp-min", formatTemp(minTemp));
   setText(".weather-city", city);
 
+  const now = new Date();
+  setText(
+    ".weather-updated-at",
+    `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")} 更新`
+  );
+
   updateUnitToggleUI();
   renderForecast(modal, daily);
   setLoading(false);
@@ -336,7 +362,7 @@ const renderForecast = (modal, daily) => {
     const weekday = i === 0 ? "今天" : getWeekday(day.date);
 
     const item = document.createElement("div");
-    item.className = "weather-forecast-item";
+    item.className = i === 0 ? "weather-forecast-item is-today" : "weather-forecast-item";
     item.innerHTML = `
       <span class="weather-forecast-day">${weekday}</span>
       <i class="weather-forecast-icon fas ${info.icon}" data-animate="${info.animate || ""}"></i>
